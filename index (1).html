@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Barcode Billing</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,Arial,sans-serif;background:#f3f4f6;color:#111}
+  header{background:#1d4ed8;color:#fff;padding:14px 16px;font-size:18px;font-weight:700}
+  .wrap{max-width:720px;margin:auto;padding:12px}
+  .card{background:#fff;border-radius:12px;padding:12px;margin-bottom:12px;box-shadow:0 1px 4px #0001}
+  input{padding:10px;border:1px solid #ccc;border-radius:8px;font-size:16px;width:100%}
+  button{padding:10px 14px;border:0;border-radius:8px;background:#1d4ed8;color:#fff;font-size:15px;cursor:pointer}
+  button.gray{background:#6b7280} button.red{background:#dc2626} button.green{background:#16a34a}
+  .row{display:flex;gap:8px;margin-bottom:8px}
+  video{width:100%;border-radius:10px;background:#000;max-height:260px;display:none}
+  table{width:100%;border-collapse:collapse;font-size:15px}
+  th,td{padding:8px 4px;text-align:left;border-bottom:1px solid #eee}
+  th:nth-child(n+3),td:nth-child(n+3){text-align:right}
+  .qty{display:inline-flex;align-items:center;gap:6px}
+  .qty button{padding:2px 9px;font-size:16px}
+  .totals{display:flex;justify-content:space-between;font-size:18px;font-weight:700;padding-top:10px}
+  .big{font-size:26px;color:#16a34a}
+  #modal{position:fixed;inset:0;background:#0008;display:none;align-items:center;justify-content:center;padding:16px}
+  #modal .box{background:#fff;border-radius:12px;padding:16px;width:100%;max-width:360px}
+  #msg{font-size:14px;color:#dc2626;min-height:18px}
+  @media print{header,.noprint{display:none}}
+</style>
+</head>
+<body>
+<header>🧾 Barcode Billing</header>
+<div class="wrap">
+
+  <div class="card noprint">
+    <div class="row">
+      <input id="code" placeholder="Scan / type barcode, press Enter" autofocus>
+      <button onclick="submitCode()">Add</button>
+    </div>
+    <div class="row">
+      <button class="green" id="camBtn" onclick="toggleCam()">📷 Scan with Camera</button>
+      <button class="gray" onclick="openModal('')">+ Manual Item</button>
+    </div>
+    <video id="video" playsinline muted></video>
+    <div id="msg"></div>
+  </div>
+
+  <div class="card">
+    <table>
+      <thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th><th class="noprint"></th></tr></thead>
+      <tbody id="list"></tbody>
+    </table>
+    <div class="totals"><span>Total Items: <span id="tItems">0</span></span>
+      <span>Total: ₹<span id="tAmt" class="big">0.00</span></span></div>
+  </div>
+
+  <div class="row noprint">
+    <button onclick="window.print()">🖨 Print</button>
+    <button class="red" onclick="clearBill()">Clear Bill</button>
+  </div>
+</div>
+
+<div id="modal"><div class="box">
+  <h3 style="margin-top:0">New Item</h3>
+  <input id="mCode" placeholder="Barcode" style="margin-bottom:8px">
+  <input id="mName" placeholder="Item name" style="margin-bottom:8px">
+  <input id="mRate" type="number" step="0.01" placeholder="Rate (₹)" style="margin-bottom:12px">
+  <div class="row"><button onclick="saveItem()">Save & Add</button><button class="gray" onclick="closeModal()">Cancel</button></div>
+</div></div>
+
+<script src="https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let products = JSON.parse(localStorage.getItem('products') || '{}');
+let cart = JSON.parse(localStorage.getItem('cart') || '[]');
+let stream = null, scanning = false, lastCode = '', lastTime = 0, zxing = null;
+
+function save(){ localStorage.setItem('products', JSON.stringify(products)); localStorage.setItem('cart', JSON.stringify(cart)); }
+function msg(t){ $('msg').textContent = t; if(t) setTimeout(()=>{ if($('msg').textContent===t) $('msg').textContent=''; },3000); }
+function beep(){ try{ const c=new (window.AudioContext||window.webkitAudioContext)(), o=c.createOscillator(); o.connect(c.destination); o.frequency.value=900; o.start(); setTimeout(()=>{o.stop();c.close()},120);}catch(e){} }
+
+function render(){
+  $('list').innerHTML = cart.map((it,i)=>`
+    <tr><td>${esc(it.name)}</td>
+    <td><span class="qty"><button class="gray noprint" onclick="chg(${i},-1)">−</button>${it.qty}<button class="noprint" onclick="chg(${i},1)">+</button></span></td>
+    <td>${(+it.rate).toFixed(2)}</td><td>${(it.rate*it.qty).toFixed(2)}</td>
+    <td class="noprint"><button class="red" onclick="del(${i})">✕</button></td></tr>`).join('')
+    || '<tr><td colspan="5" style="text-align:center;color:#888">No items. Scan a barcode.</td></tr>';
+  $('tItems').textContent = cart.reduce((s,x)=>s+x.qty,0);
+  $('tAmt').textContent = cart.reduce((s,x)=>s+x.qty*x.rate,0).toFixed(2);
+  save();
+}
+function esc(s){ return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function addToCart(code){
+  const p = products[code]; if(!p) return;
+  const ex = cart.find(x=>x.code===code);
+  if(ex) ex.qty++; else cart.push({code, name:p.name, rate:p.rate, qty:1});
+  render(); beep();
+}
+function chg(i,d){ cart[i].qty+=d; if(cart[i].qty<=0) cart.splice(i,1); render(); }
+function del(i){ cart.splice(i,1); render(); }
+function clearBill(){ if(confirm('Clear the whole bill?')){ cart=[]; render(); } }
+
+function handleCode(code){
+  code = code.trim(); if(!code) return;
+  if(products[code]) addToCart(code); else { msg('New barcode — enter details'); openModal(code); }
+}
+function submitCode(){ handleCode($('code').value); $('code').value=''; $('code').focus(); }
+$('code').addEventListener('keydown', e=>{ if(e.key==='Enter') submitCode(); });
+
+function openModal(code){
+  $('mCode').value = code; $('mName').value=''; $('mRate').value='';
+  $('modal').style.display='flex'; (code?$('mName'):$('mCode')).focus();
+}
+function closeModal(){ $('modal').style.display='none'; $('code').focus(); }
+function saveItem(){
+  const c=$('mCode').value.trim(), n=$('mName').value.trim(), r=parseFloat($('mRate').value);
+  if(!c||!n||isNaN(r)){ alert('Fill barcode, name and rate'); return; }
+  products[c]={name:n,rate:r}; save(); closeModal(); addToCart(c);
+}
+
+// ---- Camera scanning ----
+async function toggleCam(){
+  if(scanning){ stopCam(); return; }
+  const v = $('video');
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+  }catch(e){ msg('Camera blocked. Open via https:// and allow camera.'); return; }
+  v.srcObject = stream; v.style.display='block'; await v.play();
+  scanning = true; $('camBtn').textContent='⏹ Stop Camera';
+
+  if('BarcodeDetector' in window){
+    const det = new BarcodeDetector();
+    (async function loop(){
+      if(!scanning) return;
+      try{ const r = await det.detect(v); if(r.length) onScan(r[0].rawValue); }catch(e){}
+      setTimeout(loop,200);
+    })();
+  } else if(window.ZXing){
+    zxing = new ZXing.BrowserMultiFormatReader();
+    zxing.decodeFromVideoElementContinuously(v,(res)=>{ if(res) onScan(res.getText()); });
+  } else msg('Scanner library not loaded (check internet).');
+}
+function stopCam(){
+  scanning=false; $('camBtn').textContent='📷 Scan with Camera';
+  if(zxing){ try{zxing.reset()}catch(e){} zxing=null; }
+  if(stream){ stream.getTracks().forEach(t=>t.stop()); stream=null; }
+  $('video').style.display='none';
+}
+function onScan(code){
+  const now = Date.now();
+  if(code===lastCode && now-lastTime<2000) return; // avoid duplicate reads
+  lastCode=code; lastTime=now; handleCode(code);
+}
+
+render();
+</script>
+</body>
+</html>
